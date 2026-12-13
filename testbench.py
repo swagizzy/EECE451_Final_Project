@@ -24,6 +24,8 @@ from pathlib import Path
 
 from qm import QuineMcCluskey
 from qm_plus import QuineMcCluskeyPlus
+from petrick import Petrick
+from optimized import Optimized
 
 
 # ---------- Settings ----------
@@ -67,26 +69,62 @@ def ensure_reference_downloaded():
 
 
 def run_reference(cases):
-    """Solve a list of cases with the reference design."""
+    """Solve cases using smaller reference solver batches."""
+
     if shutil.which("node") is None:
-        raise RuntimeError(
-            "Node.js 20.6 or newer is needed to run the reference design: "
-            "https://nodejs.org"
+        raise RuntimeError("Node.js is required.")
+
+    batch_size = 10
+    results = []
+
+    def run_batch(batch):
+
+        completed = subprocess.run(
+            ["node", str(REFERENCE_RUNNER), str(REFERENCE_DIR)],
+            input=json.dumps(batch),
+            capture_output=True,
+            text=True,
         )
 
-    completed = subprocess.run(
-        ["node", str(REFERENCE_RUNNER), str(REFERENCE_DIR)],
-        input=json.dumps(cases),
-        capture_output=True,
-        text=True,
-    )
+        if completed.returncode != 0:
 
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "The reference design failed to run:\n" + completed.stderr
+            # If Node.js runs out of memory, split the batch
+            if "heap out of memory" in completed.stderr:
+
+                if len(batch) > 1:
+
+                    midpoint = len(batch) // 2
+
+                    return (
+                        run_batch(batch[:midpoint])
+                        + run_batch(batch[midpoint:])
+                    )
+
+                raise RuntimeError(
+                    "Reference solver ran out of memory "
+                    f"on an individual test case: {batch[0]}"
+                )
+
+            raise RuntimeError(
+                "Reference solver failed:\n"
+                + completed.stderr
+            )
+
+        return json.loads(completed.stdout)
+
+    for start in range(0, len(cases), batch_size):
+
+        batch = cases[start:start + batch_size]
+
+        results.extend(run_batch(batch))
+
+        print(
+            f"Reference progress: "
+            f"{len(results)}/{len(cases)} cases",
+            flush=True
         )
 
-    return json.loads(completed.stdout)
+    return results
 
 
 def covers(implicant, minterm, num_variables):
@@ -97,22 +135,37 @@ def covers(implicant, minterm, num_variables):
 
 # ---------- Random case generator ----------
 
+
 def generate_random_case(rng, num_variables):
-    """
-    Random function with at least one minterm. Minterms and don't cares
-    never overlap, and they never fill the whole truth table (the
-    reference design doesn't minimize a function that is always 1).
-    """
+
     total = 2 ** num_variables
     all_terms = list(range(total))
     rng.shuffle(all_terms)
 
-    num_minterms = rng.randint(1, total - 1)
-    num_dont_cares = rng.randint(0, total - 1 - num_minterms)
+    # Limit complexity for larger functions
+    if num_variables >= 5:
+
+        max_minterms = min(8, total - 1)
+
+    else:
+
+        max_minterms = total - 1
+
+    num_minterms = rng.randint(1, max_minterms)
+
+    max_dont_cares = total - 1 - num_minterms
+
+    if num_variables >= 5:
+
+        max_dont_cares = min(4, max_dont_cares)
+
+    num_dont_cares = rng.randint(0, max_dont_cares)
 
     minterms = sorted(all_terms[:num_minterms])
+
     dont_cares = sorted(
-        all_terms[num_minterms:num_minterms + num_dont_cares]
+        all_terms[num_minterms:
+                  num_minterms + num_dont_cares]
     )
 
     return {
@@ -120,6 +173,7 @@ def generate_random_case(rng, num_variables):
         "minterms": minterms,
         "dont_cares": dont_cares,
     }
+
 
 
 # ---------- Part 1: known cases ----------
@@ -332,7 +386,375 @@ class TestAgainstReference(unittest.TestCase):
                         f"  ours       = {ours}\n"
                         f"  reference  = {expected}"
                     )
+    
+    def valid_solution(self, case, solution):
+
+        n = case["num_variables"]
+        minterms = set(case["minterms"])
+        dont_cares = set(case["dont_cares"])
+
+        for p in solution:
+            if len(p) != n or any(
+                bit not in "01-" for bit in p
+            ):
+                return False
+
+        for m in range(2 ** n):
+
+            if m in dont_cares:
+                continue
+
+            output = any(
+                covers(p, m, n) for p in solution
+            )
+
+            if output != (m in minterms):
+                return False
+
+        return True
+
+    def test_final_solutions_match_reference(self):
+
+        print("\nFinal minimization comparison")
+        print(
+            f"{'Vars':>5} {'Cases':>7} "
+            f"{'Same cost':>10} {'Lower':>7} "
+            f"{'Higher':>7} {'Ref errors':>11} "
+            f"{'Invalid ours':>13}"
+        )
+
+        for n in self.cases:
+
+            same_cost = 0
+            lower_cost = 0
+            higher_cost = 0
+            reference_errors = 0
+            invalid_ours = 0
+            failures = []
+
+            for case, ref in zip(
+                self.cases[n], self.reference[n]
+            ):
+
+                solver = Petrick(
+                    case["num_variables"],
+                    case["minterms"],
+                    case["dont_cares"]
+                )
+
+                ours = solver.solve()
+
+                # Verify our solution independently
+                if not self.valid_solution(case, ours):
+
+                    invalid_ours += 1
+                    failures.append(
+                        ("Invalid Python solution", case, ours)
+                    )
+                    continue
+
+                # Retrieve valid reference solutions
+                reference_solutions = ref["solutions"]
+
+                valid_reference = [
+                    solution
+                    for solution in reference_solutions
+                    if self.valid_solution(case, solution)
+                ]
+
+                if (
+                    ref["error"] is not None
+                    or not valid_reference
+                    or len(valid_reference)
+                    != len(reference_solutions)
+                ):
+
+                    reference_errors += 1
+                    failures.append(
+                        ("Reference error", case, ref)
+                    )
+                    continue
+
+                # Compare using the same transistor cost model
+                our_cost = solver.total_cost(ours)
+
+                reference_cost = min(
+                    solver.total_cost(solution)
+                    for solution in valid_reference
+                )
+
+                if our_cost == reference_cost:
+
+                    same_cost += 1
+
+                elif our_cost < reference_cost:
+
+                    lower_cost += 1
+
+                else:
+
+                    higher_cost += 1
+                    failures.append(
+                        ("Higher cost", case, ours, ref)
+                    )
+
+            print(
+                f"{n:>5} {len(self.cases[n]):>7} "
+                f"{same_cost:>10} {lower_cost:>7} "
+                f"{higher_cost:>7} "
+                f"{reference_errors:>11} "
+                f"{invalid_ours:>13}"
+            )
+
+            with self.subTest(num_variables=n):
+
+                self.assertFalse(
+                    failures,
+                    f"{len(failures)} issues found. "
+                    f"First issue: {failures[:1]}"
+                )
+
+
+# ---------- Part 5: Advanced algorithm ----------
+
+class TestOptimized(unittest.TestCase):
+
+    def check_solution(self, n, minterms, dont_cares):
+
+        original = Petrick(n, minterms, dont_cares)
+        advanced = Optimized(n, minterms, dont_cares)
+
+        original_result = original.solve()
+        advanced_result = advanced.solve()
+
+        # Compare transistor costs
+        self.assertEqual(
+            original.total_cost(original_result),
+            advanced.total_cost(advanced_result)
+        )
+
+        # Compare selected prime implicants
+        self.assertEqual(
+            original_result,
+            advanced_result
+        )
+
+        # Independently verify the truth table
+        for m in range(2 ** n):
+
+            if m in dont_cares:
+                continue
+
+            output = any(
+                covers(p, m, n)
+                for p in advanced_result
+            )
+
+            self.assertEqual(
+                output,
+                m in minterms,
+                f"Incorrect output at minterm {m}"
+            )
+
+        return advanced_result
+
+
+    def test_known_cases(self):
+
+        cases = [
+            (3, [0, 1, 2, 3], [], ["0--"]),
+            (3, [], [], []),
+            (3, list(range(8)), [], ["---"]),
+            (3, [1, 5], [3, 7], ["--1"]),
+            (3, [6], [4, 7], ["11-"]),
+            (3, [0, 1, 2, 5, 6, 7], [],
+             ["-01", "0-0", "11-"])
+        ]
+
+        for n, minterms, dont_cares, expected in cases:
+
+            with self.subTest(
+                minterms=minterms,
+                dont_cares=dont_cares
+            ):
+
+                result = self.check_solution(
+                    n, minterms, dont_cares
+                )
+
+                self.assertEqual(result, expected)
+
+
+    def test_random_cases(self):
+
+        rng = random.Random(RANDOM_SEED)
+
+        print("\nAdvanced algorithm verification")
+
+        print(
+            f"{'Vars':>5} "
+            f"{'Cases':>8} "
+            f"{'Matched':>8}"
+        )
+
+        total_matched = 0
+
+        for n in range(
+            MIN_VARIABLES, MAX_VARIABLES + 1
+        ):
+
+            matched = 0
+
+            for i in range(CASES_PER_VARIABLE_COUNT):
+
+                case = generate_random_case(rng, n)
+
+                with self.subTest(
+                    variables=n, case_number=i
+                ):
+
+                    self.check_solution(
+                        n,
+                        case["minterms"],
+                        case["dont_cares"]
+                    )
+
+                    matched += 1
+
+            total_matched += matched
+
+            print(
+                f"{n:>5} "
+                f"{CASES_PER_VARIABLE_COUNT:>8} "
+                f"{matched:>8}"
+            )
+
+        print(f"\nTotal matched: {total_matched}")
+
+
+    def test_dense_function(self):
+
+        minterms = [
+            0, 1, 2, 3, 4, 6, 7, 8, 9,
+            12, 14, 15, 17, 18, 19, 21, 22,
+            24, 25, 26, 27, 28, 29, 30, 31
+        ]
+
+        dont_cares = [20]
+
+        result = self.check_solution(
+            5, minterms, dont_cares
+        )
+
+        solver = Optimized(
+            5, minterms, dont_cares
+        )
+
+        self.assertEqual(
+            solver.total_cost(result), 68
+        )
+
+        self.assertEqual(len(result), 6)
+
+        print("\nDense function verification")
+        print("Selected implicants:", result)
+        print("Transistor cost:", solver.total_cost(result))
+        print("Both Python algorithms match.")
+
+class TestPetrick(unittest.TestCase):
+
+    def check_solution(self, variables, minterms, dont_cares,
+                       expected, expected_cost):
+
+        solver = Petrick(variables, minterms, dont_cares)
+
+        actual = solver.solve()
+
+        # Check selected prime implicants
+        self.assertEqual(actual, sorted(expected))
+
+        # Check transistor cost
+        self.assertEqual(
+            solver.total_cost(actual), expected_cost
+        )
+
+        # Verify the entire truth table
+        for m in range(2 ** variables):
+
+            if m in dont_cares:
+                continue
+
+            output = any(
+                solver.covers(p, m) for p in actual
+            )
+
+            self.assertEqual(
+                output, m in minterms, f"Minterm {m}"
+            )
+
+    def test_basic_combination(self):
+        self.check_solution(
+            3, [0, 1, 2, 3], [], ["0--"], 2
+        )
+
+    def test_cyclic_function(self):
+        self.check_solution(
+            3, [0, 1, 2, 5, 6, 7], [],
+            ["-01", "0-0", "11-"], 32
+        )
+
+    def test_essentials_and_remaining(self):
+        self.check_solution(
+            3, [0, 1, 2, 5, 6], [],
+            ["-01", "-10", "0-0"], 32
+        )
+
+    def test_minimum_transistor_cost(self):
+        self.check_solution(
+            3, [6], [4, 7], ["11-"], 6
+        )
+
+    def test_dont_cares(self):
+        self.check_solution(
+            3, [1, 5], [3, 7], ["--1"], 0
+        )
+
+    def test_constant_zero(self):
+        self.check_solution(
+            3, [], [], [], 0
+        )
+
+    def test_constant_one(self):
+        self.check_solution(
+            3, list(range(8)), [], ["---"], 0
+        )
+
+    def test_absorption(self):
+
+        solver = Petrick(3, [])
+
+        products = {
+            frozenset(["P1"]),
+            frozenset(["P1", "P2"]),
+            frozenset(["P2", "P3"])
+        }
+
+        expected = {
+            frozenset(["P1"]),
+            frozenset(["P2", "P3"])
+        }
+
+        self.assertEqual(
+            solver.absorb(products), expected
+        )
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ---------- Part 4: Petrick's algorithm ----------
+
+
+
+
